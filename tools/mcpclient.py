@@ -89,6 +89,45 @@ class Server:
         except ValueError:
             return texts[0]
 
+    def call_many(self, calls: list[tuple[str, dict]]) -> list:
+        """Sends every call before reading any answer, as concurrent clients
+        would, and returns the answers in the order the calls were given:
+        the parsed JSON of each, or {"error": text} for a tool error."""
+        with self._lock:
+            ids = []
+            for name, args in calls:
+                self._id += 1
+                ids.append(self._id)
+                self._send({"jsonrpc": "2.0", "id": self._id, "method": "tools/call",
+                            "params": {"name": name, "arguments": args or {}}})
+            got = {}
+            while len(got) < len(ids):
+                line = self.proc.stdout.readline()
+                if not line:
+                    raise RuntimeError("server closed while waiting for concurrent calls")
+                line = line.strip()
+                if not line.startswith("{"):
+                    continue
+                msg = json.loads(line)
+                if msg.get("id") in ids:
+                    got[msg["id"]] = msg
+        out = []
+        for rid in ids:
+            msg = got[rid]
+            if "error" in msg:
+                out.append({"error": str(msg["error"])})
+                continue
+            res = msg["result"]
+            texts = [c["text"] for c in res.get("content", []) if c.get("type") == "text"]
+            if res.get("isError"):
+                out.append({"error": texts[0] if texts else str(res)})
+                continue
+            try:
+                out.append(json.loads(texts[0]))
+            except (ValueError, IndexError):
+                out.append(texts[0] if texts else res)
+        return out
+
     def call_text(self, name: str, args: dict | None = None) -> str:
         res = self._request("tools/call", {"name": name, "arguments": args or {}})
         return "\n".join(c["text"] for c in res.get("content", []) if c.get("type") == "text")

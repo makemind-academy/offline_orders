@@ -16,13 +16,15 @@ import 'serve_bundle.dart';
 ///
 /// Run:  dart run bin/server.dart --till=http://localhost:8766/mcp
 void main(List<String> args) async {
+  // Relative paths below are the server folder's, wherever the server is started from.
+  Directory.current = File.fromUri(Platform.script).parent.parent;
   final till = args
       .firstWhere((a) => a.startsWith('--till='),
           orElse: () => '--till=http://localhost:8766/mcp')
       .substring('--till='.length);
   const config = McpServerConfig(
     name: 'Order Pad',
-    version: '1.0.0',
+    version: '1.0.1',
     capabilities: ServerCapabilities(
       tools: ToolsCapability(listChanged: true),
       resources: ResourcesCapability(listChanged: true),
@@ -34,7 +36,10 @@ void main(List<String> args) async {
 
   final transport = McpServer.createStdioTransport().get();
   server.connect(transport);
-  await Completer<void>().future;
+  // A stdio server lives as long as its client: when the client closes
+  // the connection, the process ends with it.
+  await transport.onClose;
+  exit(0);
 }
 
 class Pending {

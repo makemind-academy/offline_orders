@@ -14,7 +14,7 @@ Article: [orders-with-the-till-gone](https://makemind.dev/en/field/orders-with-t
 
 ## Open it in AppPlayer
 
-Start the till: `dart run bin/server.dart --http=8765` in `till_server/`. Add a server app with command `dart`, arguments `run bin/server.dart`, working directory `pad_server/`. The pad keeps taking orders while the till is down and delivers them, in order, once it is back.
+Start the till: `dart run <absolute path>/till_server/bin/server.dart --http=8766`. Add a server app with command `dart`, arguments `run <absolute path>/pad_server/bin/server.dart --till=http://localhost:8766/mcp` (8766 is also the pad's default, so `--till` may be left out). The server finds its own files from where it is, so no working folder is needed. The pad keeps taking orders while the till is down and delivers them, in order, once it is back.
 
 ## Verify
 

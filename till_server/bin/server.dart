@@ -1,4 +1,3 @@
-import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -18,9 +17,11 @@ import 'package:mcp_server/mcp_server.dart';
 ///     this, "flush the queue after reconnect" turns into double charges the
 ///     first time an ack is lost.
 void main(List<String> args) async {
+  // Relative paths below are the server folder's, wherever the server is started from.
+  Directory.current = File.fromUri(Platform.script).parent.parent;
   const config = McpServerConfig(
     name: 'Truck Till',
-    version: '1.0.0',
+    version: '1.0.1',
     capabilities: ServerCapabilities(
       tools: ToolsCapability(listChanged: true),
       resources: ResourcesCapability(listChanged: true),
@@ -34,7 +35,10 @@ void main(List<String> args) async {
     // tool calls back to the tools above.
   final transport = await McpServer.createTransport(transportFor(args)).get();
   server.connect(transport);
-  await Completer<void>().future;
+  // The process lives as long as its transport: over stdio that is until
+  // the client closes the connection; over HTTP it stays up.
+  await transport.onClose;
+  exit(0);
 }
 
 class TillServer {

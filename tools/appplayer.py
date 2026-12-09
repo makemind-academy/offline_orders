@@ -14,6 +14,9 @@ Requirements
   * APPPLAYER_APP   path to AppPlayer.app            (default: /Applications/AppPlayer.app)
   * APPPLAYER_PORT  debug MCP port                   (default: 7931; Pro listens on 7930)
   * APPPLAYER_DOMAIN preferences domain                (default: the app's bundle id)
+  * APPPLAYER_LOG_DIR when set: each launch's stdout/stderr goes to player-<time>.log
+    there, every open and disconnect is appended to opens.log, and a tile that does
+    not open leaves hang-<time>/ (ui.tree, ui.text, screenshot) before the error.
 
 As a library:
     from appplayer import AppPlayer
@@ -108,6 +111,59 @@ def _upsert(key: str, entry: dict, plist: str = PLIST) -> bool:
     return True
 
 
+def _decode_png(data: bytes):
+    """Decode the player's screenshot PNG with the standard library only.
+
+    Handles 8- and 16-bit RGB/RGBA, non-interlaced — what ui.screenshot returns
+    (players built with newer Flutter SDKs return 16-bit RGBA).
+    Returns (width, height, pixel) where pixel(x, y) gives an (r, g, b) tuple."""
+    import struct
+    import zlib
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError("not a PNG")
+    pos, idat, w = 8, b"", 0
+    while pos < len(data):
+        length, kind = struct.unpack(">I4s", data[pos:pos + 8])
+        chunk = data[pos + 8:pos + 8 + length]
+        if kind == b"IHDR":
+            w, h, depth, color, _, _, interlace = struct.unpack(">IIBBBBB", chunk)
+            if depth not in (8, 16) or color not in (2, 6) or interlace:
+                raise ValueError(f"unsupported PNG (depth {depth}, colour {color}, interlace {interlace})")
+            # Filters work on bytes per pixel; a 16-bit sample is two bytes.
+            sample = depth // 8
+            bpp = (4 if color == 6 else 3) * sample
+        elif kind == b"IDAT":
+            idat += chunk
+        pos += 12 + length
+    raw, stride = zlib.decompress(idat), w * bpp
+    out, prev = bytearray(), bytearray(stride)
+    for row in range(h):
+        f = raw[row * (stride + 1)]
+        line = bytearray(raw[row * (stride + 1) + 1:(row + 1) * (stride + 1)])
+        for i in range(stride):
+            a = line[i - bpp] if i >= bpp else 0
+            b = prev[i]
+            c = prev[i - bpp] if i >= bpp else 0
+            if f == 1:
+                line[i] = (line[i] + a) & 0xFF
+            elif f == 2:
+                line[i] = (line[i] + b) & 0xFF
+            elif f == 3:
+                line[i] = (line[i] + (a + b) // 2) & 0xFF
+            elif f == 4:
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                line[i] = (line[i] + (a if pa <= pb and pa <= pc else b if pb <= pc else c)) & 0xFF
+        out += line
+        prev = line
+
+    def pixel(x, y):
+        # For 16-bit samples the high byte (big-endian, first) is the 8-bit value.
+        i = y * stride + x * bpp
+        return out[i], out[i + sample], out[i + 2 * sample]
+
+    return w, h, pixel
+
 
 def _open_file(port: int) -> str:
     """The label of the tile a sample left open — samples run in separate
@@ -115,7 +171,20 @@ def _open_file(port: int) -> str:
     return os.path.join(tempfile.gettempdir(), f"appplayer-driver-{port}.open")
 
 
+LOG_DIR = os.environ.get("APPPLAYER_LOG_DIR", "")
+# The launcher's top bar covers the screen above this line; a tap there does not reach a tile.
+TOP_BAR_BOTTOM = 64
+
+
+def _note(line: str) -> None:
+    if LOG_DIR:
+        os.makedirs(LOG_DIR, exist_ok=True)
+        with open(os.path.join(LOG_DIR, "opens.log"), "a") as f:
+            f.write(f"{time.strftime('%H:%M:%S')} {line}\n")
+
+
 def _remember_open(port: int, label: str) -> None:
+    _note(f"open {label}" if label else "closed")
     with open(_open_file(port), "w") as f:
         f.write(label)
 
@@ -125,6 +194,16 @@ def _recall_open(port: int) -> str:
         return open(_open_file(port)).read().strip()
     except FileNotFoundError:
         return ""
+
+
+def _descendants(pid: str) -> list[str]:
+    """Every process started by [pid], directly or through its children."""
+    out = []
+    kids = subprocess.run(["pgrep", "-P", pid], capture_output=True, text=True).stdout.split()
+    for k in kids:
+        out.append(k)
+        out.extend(_descendants(k))
+    return out
 
 
 def _tree_digest(root: str) -> str:
@@ -149,18 +228,23 @@ class AppPlayer:
         self.path = None
 
     # ------------------------------------------------------------- lifecycle
-    def register_server(self, server_id: str, name: str, cwd: str,
+    def register_server(self, server_id: str, name: str, server_dir: str,
                         command: str = "dart", args: list[str] | None = None,
                         description: str = "") -> None:
-        """Register a stdio MCP server as a launcher app. Already registered as is:
-        nothing is written and the running player is kept."""
+        """Register a stdio MCP server as a launcher app, the way a person can on
+        the add-app screen: a command and its arguments, no working folder. An
+        argument under `bin/` is made absolute against `server_dir`, so the
+        server must find its own files from its location, as every MCP client
+        requires. Already registered as is: nothing is written and the running
+        player is kept."""
+        base = os.path.abspath(server_dir)
+        arguments = [os.path.join(base, a) if a.startswith("bin/") else a
+                     for a in (args or ["run", "bin/server.dart"])]
         now = time.strftime("%Y-%m-%dT%H:%M:%S")
         wrote = _upsert("servers.v1", plist=self.plist, entry={
             "id": server_id, "name": name, "description": description,
             "transportType": "stdio",
-            "transportConfig": {"command": command,
-                                "arguments": args or ["run", "bin/server.dart"],
-                                "workingDirectory": os.path.abspath(cwd)},
+            "transportConfig": {"command": command, "arguments": arguments},
             "createdAt": now, "lastConnectedAt": None, "isFavorite": False, "metadata": None,
         })
         wrote |= _upsert("apps.v1", plist=self.plist, entry={
@@ -215,6 +299,7 @@ class AppPlayer:
         open is disconnected from its context menu (its stdio server exits, the
         next open starts it fresh). The player is launched only when it is not
         running."""
+        self._size = (width, height)
         if self._listening() and self._back_to_launcher():
             self._disconnect_last()
             self._resize(width, height)
@@ -250,12 +335,9 @@ class AppPlayer:
         _remember_open(self.port, "")
 
     def _resize(self, width: int, height: int) -> None:
-        # Move first: a window left against the screen's edge is clipped there
-        # and comes out narrower than asked.
-        subprocess.run(["osascript", "-e",
-                        f'tell application "System Events" to tell process "AppPlayer" '
-                        f'to set position of front window to {{40, 40}}'],
-                       capture_output=True)
+        # Only the size: captures come from the player's own renderer, and the
+        # player reopens where it was last left, so its position stays with
+        # whoever is using this machine.
         subprocess.run(["osascript", "-e",
                         f'tell application "System Events" to tell process "AppPlayer" '
                         f'to set size of front window to {{{width}, {height}}}'],
@@ -265,17 +347,28 @@ class AppPlayer:
     def _relaunch(self, width: int, height: int) -> None:
         """Quit the player that owns the debug port (only that one), launch, resize."""
         r = subprocess.run(["lsof", f"-tiTCP:{self.port}", "-sTCP:LISTEN"], capture_output=True, text=True)
+        # The stdio servers the player started do not end when it does; note
+        # them while they are still its children and end them after it.
+        started = [c for pid in r.stdout.split() for c in _descendants(pid)]
         for pid in r.stdout.split():
             subprocess.run(["kill", pid])
         for _ in range(40):
             if not self._listening():
                 break
             time.sleep(0.5)
+        for pid in started:
+            subprocess.run(["kill", pid], capture_output=True)
         subprocess.run(["defaults", "write", self.plist, "flutter.settings.debug_mcp", "-bool", "true"], check=True)
         # -g: launch without bringing the player to the front. The gate relaunches it
         # for every sample; activating it each time takes the keyboard and the
         # screen away from whoever is working on this machine.
-        subprocess.run(["open", "-g", "-n", self.app], check=True)
+        out = []
+        if LOG_DIR:
+            os.makedirs(LOG_DIR, exist_ok=True)
+            log = os.path.join(LOG_DIR, f"player-{time.strftime('%H%M%S')}.log")
+            out = ["--stdout", log, "--stderr", log]
+            _note(f"launch {log}")
+        subprocess.run(["open", "-g", "-n", *out, self.app], check=True)
         for _ in range(60):
             if self._listening():
                 break
@@ -285,6 +378,16 @@ class AppPlayer:
         time.sleep(1.5)
         self._resize(width, height)
         self.sid = self.path = None
+        # The port opens before the launcher has built its grid; with a few
+        # hundred apps registered, or on a busy machine, the first calls time
+        # out. Wait until the launcher answers before anyone drives it.
+        for _ in range(8):
+            try:
+                if self.at_launcher():
+                    break
+            except (Exception, SystemExit):  # noqa: BLE001 — not answering yet
+                self.sid = self.path = None
+            time.sleep(2)
 
     # -------------------------------------------------------------------- mcp
     def _post(self, path, payload):
@@ -337,11 +440,34 @@ class AppPlayer:
         """The launcher is the only screen whose bar reads `AppPlayer` at the top-left."""
         return any(t == "AppPlayer" and r[1] < 30 for t, r in self.texts("AppPlayer"))
 
+    def _relaunch_once(self, label: str, open_it):
+        """Run [open_it]; when the tile does not open, relaunch the player and try once more.
+
+        A player can reach a state where the launcher answers and taps return ok
+        but no tile opens, and a reused player stays in it. Its state is kept
+        first, then the player that owns the debug port is launched fresh."""
+        try:
+            return open_it()
+        except AssertionError as e:
+            if "did not open" not in str(e):
+                raise
+            try:
+                self._keep_hang(label)
+            except Exception:  # noqa: BLE001 — a player that cannot answer is relaunched all the same
+                pass
+            _note(f"relaunch after '{label}' did not open")
+            self._relaunch(*getattr(self, "_size", (1280, 900)))
+            return open_it()
+
     def open_server(self, server_id: str, name: str | None = None):
         """From the launcher: tap the tile registered for this server (by its label)
         and wait until the launcher has gone — a tap that lands while the grid is
-        still settling is silently lost, so it is retried."""
+        still settling is silently lost, so it is retried. A player that opens no
+        tile at all is relaunched once."""
         label = name or self._app_name(server_id)
+        return self._relaunch_once(label, lambda: self._open_server(server_id, label))
+
+    def _open_server(self, server_id: str, label: str):
         for attempt in range(6):
             hits = None
             for _ in range(20):
@@ -350,8 +476,12 @@ class AppPlayer:
                     break
                 time.sleep(0.5)
             if not hits:
-                raise AssertionError(f"launcher tile '{label}' not found")
+                # With many apps registered the tile can sit below the fold.
+                return self._open_tile(label)
             r = hits[-1]
+            if r[1] - 20 < TOP_BAR_BOTTOM:
+                # The icon is under the top bar; _open_tile brings the row down first.
+                return self._open_tile(label)
             # The label sits under the icon; the whole tile is the tap target.
             self._text_result("ui.tap", {"x": r[0] + r[2] / 2, "y": r[1] - 20})
             for _ in range(20):
@@ -359,24 +489,81 @@ class AppPlayer:
                 if not self.at_launcher():
                     _remember_open(self.port, label)
                     return {"ok": True, "opened": server_id}
-        raise AssertionError(f"launcher tile '{label}' did not open")
+        raise AssertionError(f"launcher tile '{label}' did not open (label at {r})")
 
-    def open_tile(self, label: str, drag_x: float = 215, drag_from_y: float = 820, drag_to_y: float = 220):
-        """Open a launcher tile by label, scrolling the grid until it is on
-        screen — at phone width the launcher shows a few dozen tiles at a time."""
-        for _ in range(12):
-            hits = [r for t, r in self.texts(label) if t == label]
-            if hits:
+    def _keep_hang(self, label: str) -> None:
+        """What a player that stopped opening tiles looks like, kept before anyone restarts it."""
+        if not LOG_DIR:
+            return
+        d = os.path.join(LOG_DIR, f"hang-{time.strftime('%H%M%S')}")
+        os.makedirs(d, exist_ok=True)
+        _note(f"hang on '{label}' -> {d}")
+        for name, tool in (("tree.json", "ui.tree"), ("text.json", "ui.text")):
+            with open(os.path.join(d, name), "w") as f:
+                json.dump(self.call(tool), f, ensure_ascii=False, indent=1)
+        self.shot(os.path.join(d, "screen.png"))
+
+    def scroll(self, dy: float, x: float | None = None, y: float | None = None):
+        """Scroll the surface under a point by `dy` logical pixels (positive: down)."""
+        args = {"dy": dy}
+        if x is not None and y is not None:
+            args.update({"x": x, "y": y})
+        return self._text_result("ui.scroll", args)
+
+    def open_tile(self, label: str, step: float = 400, drag_x: float | None = None,
+                  drag_from_y: float | None = None, drag_to_y: float | None = None):
+        """Open a launcher tile by label, scrolling the grid until it is on screen.
+        The `drag_*` arguments are accepted for older callers and no longer used.
+
+        The grid builds only the rows near the viewport, and it reopens where it
+        was last left. A drag flings: with a few hundred tiles one drag goes from
+        the first row to the last and the rows between are never built, so a tile
+        there is never seen. `ui.scroll` moves by exactly what it is asked: go to
+        the top, then come down less than a screen at a time. A player that
+        opens no tile at all is relaunched once."""
+        return self._relaunch_once(label, lambda: self._open_tile(label, step))
+
+    def _open_tile(self, label: str, step: float = 400):
+        def find():
+            return [r for t, r in self.texts(label) if t == label]
+
+        def tap_it(hits):
+            # A tap that lands while the grid is still settling from the
+            # scroll is lost; look the tile up again and tap again.
+            r = hits[-1]
+            for _ in range(4):
+                hits = find() or hits
                 r = hits[-1]
+                if r[1] - 20 < TOP_BAR_BOTTOM:
+                    # The icon above the label is under the top bar, and a
+                    # tap there lands on the bar. Bring the row back down.
+                    self.scroll(-160)
+                    time.sleep(0.6)
+                    continue
                 self._text_result("ui.tap", {"x": r[0] + r[2] / 2, "y": r[1] - 20})
-                for _ in range(20):
+                for _ in range(10):
                     time.sleep(0.5)
                     if not self.at_launcher():
                         _remember_open(self.port, label)
                         return {"ok": True, "opened": label}
-                raise AssertionError(f"tile '{label}' did not open")
-            self.drag(drag_x, drag_from_y, drag_x, drag_to_y, hold_ms=0)
-            time.sleep(0.8)
+            raise AssertionError(f"tile '{label}' did not open (label at {r})")
+
+        hits = find()
+        if hits:
+            return tap_it(hits)
+        self.scroll(-100000)                      # to the first row, wherever it was left
+        time.sleep(0.6)
+        seen = None
+        for _ in range(200):
+            hits = find()
+            if hits:
+                return tap_it(hits)
+            now = sorted(self.texts(""))
+            if now == seen:                       # the last row: nothing moved
+                break
+            seen = now
+            self.scroll(step)
+            time.sleep(0.5)
         raise AssertionError(f"tile '{label}' not found after scrolling")
 
     def _app_name(self, server_id: str) -> str:
@@ -396,13 +583,40 @@ class AppPlayer:
     def has_text(self, contains: str) -> bool:
         return any(contains in t for t, _ in self.texts(contains))
 
-    def wait_text(self, contains: str, timeout: float = 40) -> None:
+    def _wait(self, test, timeout: float, message: str) -> None:
+        """Poll until `test()` holds, with one last look after the time is up.
+
+        A failure says what the screen showed, when, and how long the player took
+        to answer, so a screen that never changed and a player that stopped
+        answering read differently in the log."""
         end = time.time() + timeout
-        while time.time() < end:
-            if self.has_text(contains):
+        slowest = 0.0
+        while True:
+            began = time.time()
+            ok = test()
+            last = time.time() - began
+            slowest = max(slowest, last)
+            if ok:
                 return
+            if time.time() >= end:
+                break
             time.sleep(0.5)
-        raise AssertionError(f"'{contains}' never appeared on screen")
+        raise AssertionError(f"{message} after {timeout:g} s\n{self._evidence(last, slowest)}")
+
+    def _evidence(self, last: float, slowest: float) -> str:
+        stamp = time.strftime("%H:%M:%S")
+        head = f"   at {stamp} · last read took {last:.2f} s · slowest read {slowest:.2f} s"
+        try:
+            began = time.time()
+            shown = [t for t, _ in self.texts("")]
+            took = time.time() - began
+        except Exception as e:  # the player is not answering at all
+            return f"{head}\n   the player did not answer a read of the screen: {e!r}"
+        rows = "\n".join(f"   | {t}" for t in shown) or "   | (no text on screen)"
+        return f"{head}\n   the player answered in {took:.2f} s; on screen:\n{rows}"
+
+    def wait_text(self, contains: str, timeout: float = 40) -> None:
+        self._wait(lambda: self.has_text(contains), timeout, f"'{contains}' never appeared on screen")
 
     def wait_exact(self, text: str, timeout: float = 40) -> None:
         """Wait for a widget whose whole label is `text`.
@@ -410,21 +624,33 @@ class AppPlayer:
         `wait_text` matches a substring, so it also matches the button that was
         just pressed ("Dim 30 %" contains "30 %"). A readout is its own label.
         """
-        end = time.time() + timeout
-        while time.time() < end:
-            if any(t == text for t, _ in self.texts(text)):
-                return
-            time.sleep(0.5)
-        raise AssertionError(f"no widget reads exactly '{text}'")
+        self._wait(lambda: any(t == text for t, _ in self.texts(text)), timeout, f"no widget reads exactly '{text}'")
 
     def wait_gone(self, contains: str, timeout: float = 40) -> None:
         """Wait until `contains` is off screen — a page left, a row cleared."""
-        end = time.time() + timeout
-        while time.time() < end:
-            if not self.has_text(contains):
-                return
-            time.sleep(0.5)
-        raise AssertionError(f"'{contains}' is still on screen")
+        self._wait(lambda: not self.has_text(contains), timeout, f"'{contains}' is still on screen")
+
+    def expect_painted(self, text: str, min_pixels: int = 20) -> None:
+        """The text is on screen and actually painted where ui.text says it is.
+
+        ui.text also reports a row clipped out of a fixed-height box or scrolled
+        out of view, with a rect where nothing of it shows. A painted label
+        leaves glyph pixels in its rect; a clipped one leaves the background."""
+        rows = [r for t, r in self.texts(text) if t == text] or [r for t, r in self.texts(text) if text in t]
+        if not rows:
+            raise AssertionError(f"'{text}' is not on screen")
+        res = self.call("ui.screenshot", {})
+        png = next(base64.b64decode(c["data"]) for c in res.get("content", []) if c.get("type") == "image")
+        width, height, px = _decode_png(png)
+        x, y, w, h = rows[0]
+        if x + w <= 0 or y + h <= 0 or x >= width or y >= height:
+            raise AssertionError(f"'{text}' lies outside the window")
+        bg = px(min(width - 1, max(0, x - 4)), min(height - 1, max(0, y + h // 2)))
+        marks = sum(1 for yy in range(max(0, y), min(height, y + h)) for xx in range(max(0, x), min(width, x + w))
+                    if sum(abs(a - b) for a, b in zip(px(xx, yy), bg)) > 60)
+        if marks < min_pixels:
+            raise AssertionError(f"'{text}' is reported at {rows[0]} but nothing of it is painted there "
+                                 f"(clipped or scrolled out of view)")
 
     def expect_text(self, contains: str) -> None:
         if not self.has_text(contains):
@@ -443,7 +669,7 @@ class AppPlayer:
             raise AssertionError(f"'{contains}': only {len(rows)} row(s) on screen")
         if edge == "left":
             rows = [[r[0], r[1], 0, r[3]] for r in rows]
-        # A header or a total may carry the same token once; a *column* is the
+        # A header or a total may carry the same text once; a *column* is the
         # group that repeats. That group must hold `min_rows` and be the only one.
         # Layout rects are fractional, so two cells that share a column can round
         # a pixel apart. A column is a cluster, not an exact number.

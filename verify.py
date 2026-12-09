@@ -20,7 +20,7 @@ for f in (os.path.join(PAD, "outbox.json"), os.path.join(TILL, "ledger.json")):
         os.remove(f)
 
 ap = AppPlayer()
-ap.register_server("com.makemind.sample.pad", "Order pad", cwd=PAD,
+ap.register_server("com.makemind.sample.pad", "Order pad", server_dir=PAD,
                    args=["run", "bin/server.dart", f"--till={URL}"])
 
 with serve_http(TILL_CMD, cwd=TILL, port=PORT):
@@ -33,9 +33,11 @@ with serve_http(TILL_CMD, cwd=TILL, port=PORT):
     ap.shot(f"{CAP}/01_online.png")
 
 # The till is gone. The pad is on its own.
-for item, n in (("Take sandwich", "1"), ("Take juice", "2"), ("Take coffee", "3")):
+# Each order waits for its own id: the notice line stays on screen, so
+# "kept on the pad" alone is already there for the second and third press.
+for item, oid in (("Take sandwich", "pad1-002"), ("Take juice", "pad1-003"), ("Take coffee", "pad1-004")):
     ap.tap(item)
-    ap.wait_text("kept on the pad")
+    ap.wait_text(f"took {oid} — kept on the pad")
 ap.wait_text("NO TILL")
 ap.expect_text("pad1-002")
 ap.shot(f"{CAP}/02_offline.png")
